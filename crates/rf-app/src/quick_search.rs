@@ -45,9 +45,8 @@ const FILE_NAME_MATCH: i32 = 60;
 const RUN_COMMAND: i32 = 990;
 /// Results per kind.
 const MAX_APPS: usize = 4;
-pub(crate) const DEFAULT_FILE_RESULT_LIMIT: usize = 7;
-/// The most file candidates the index returns per drive (issue 1847).
-pub(crate) const MAX_FILE_RESULT_LIMIT: usize = 60;
+// how many files are listed, and the most the index returns per drive (issue 1847): in rf-settings, the setting is read with them
+pub(crate) use rf_settings::{DEFAULT_FILE_RESULT_LIMIT, MAX_FILE_RESULT_LIMIT};
 const MAX_BOOKMARKS: usize = 3;
 /// Minimum pointer travel (logical px) before a held press becomes a file drag.
 const DRAG_THRESHOLD_PX: f32 = 8.0;
@@ -1875,6 +1874,9 @@ impl Render for QuickSearch {
                     .group("qs-row")
                     .relative()
                     .h(px(ROW_H))
+                    // the list has a max height and scrolls: a row that may shrink is pressed down to its icon instead when
+                    // the results are taller than the list (a letter or two typed), and the rows touch (issue 4416)
+                    .flex_shrink_0()
                     .px_2()
                     .gap_3()
                     .items_center()
