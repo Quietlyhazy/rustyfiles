@@ -81,7 +81,12 @@ fn folder(path: &Path) -> anyhow::Result<IShellFolder> {
 }
 
 fn menu_for_items(owner: HWND, items: &[PathBuf]) -> anyhow::Result<IContextMenu> {
-    let Some(parent) = items.first().and_then(|p| p.parent()) else { return ui_object_for_items(owner, items) };
+    // A network share (`\\server\share`) or a drive root has no `Path::parent`, and through the folder there was then no menu at all
+    // ("no parent"): the share's menu had no "Show more options" and no "Map network drive…" (issue 4689). One goes through its parent
+    // in the shell (the server, This PC), several through the desktop with their full ID lists.
+    let Some(parent) = items.first().and_then(|p| p.parent()) else {
+        return if items.len() == 1 { menu_for_one(owner, &items[0]) } else { menu_across_folders(owner, items) };
+    };
     if items.iter().all(|p| p.parent() == Some(parent)) {
         match ui_object_for_items(owner, items) {
             Ok(cm) => return Ok(cm),
@@ -353,6 +358,8 @@ pub struct ShellItem {
     pub verb: String,
     pub icon: Option<ShellIcon>,
     pub enabled: bool,
+    /// Whether the row has Windows' tick (OneDrive's "Always keep on this device" when it is on), see [`has_tick`].
+    pub checked: bool,
     pub separator: bool,
     pub children: Vec<ShellItem>,
     /// A submenu [`build_deferring`] left unfilled (the shell fills it when it opens, and that is slow: "Open with" took 70–210 ms):
@@ -564,27 +571,31 @@ pub fn build_deferring(owner: HWND, target: &ShellTarget) -> anyhow::Result<(u64
 /// Fills the submenus [`build_deferring`] left for later in session `session`: (their [`ShellItem::deferred`] number, their
 /// items). Call on the shell STA thread, after `build_deferring`.
 pub fn fill_deferred(session: u64) -> anyhow::Result<Vec<(u8, Vec<ShellItem>)>> {
-    SESSIONS.with(|v| {
+    // The session's parts are copied out and SESSIONS is let go before any handler runs: a handler that pumps messages (the same
+    // reason `keep_session` drops outside the borrow) can re-enter `build` and `keep_session`, and that borrow_mut panicked with
+    // "already borrowed" while this one was held (issue 4630, right click on an app of shell:AppsFolder, "Show more options").
+    let (cm, deferred, ext) = SESSIONS.with(|v| {
         let v = v.borrow();
         let s = v.iter().find(|s| s.id == session).ok_or_else(|| anyhow::anyhow!("menu session expired"))?;
-        let cm3: Option<IContextMenu3> = s.cm.cast().ok();
-        let cm2: Option<IContextMenu2> = s.cm.cast().ok();
-        let mut out = Vec::new();
-        for (k, &(pos, sub)) in s.deferred.iter().enumerate() {
-            unsafe {
-                init_submenu(cm3.as_ref(), cm2.as_ref(), sub, pos);
-                let mut children = read_menu(&s.cm, cm3.as_ref(), cm2.as_ref(), sub, 1, None);
-                trim_separators(&mut children);
-                if let Some(ext) = &s.ext {
-                    unplate_app_icons(&mut children, ext);
-                }
-                out.push((k as u8, children));
+        Ok::<_, anyhow::Error>((s.cm.clone(), s.deferred.clone(), s.ext.clone()))
+    })?;
+    let cm3: Option<IContextMenu3> = cm.cast().ok();
+    let cm2: Option<IContextMenu2> = cm.cast().ok();
+    let mut out = Vec::new();
+    for (k, &(pos, sub)) in deferred.iter().enumerate() {
+        unsafe {
+            init_submenu(cm3.as_ref(), cm2.as_ref(), sub, pos);
+            let mut children = read_menu(&cm, cm3.as_ref(), cm2.as_ref(), sub, 1, None);
+            trim_separators(&mut children);
+            if let Some(ext) = &ext {
+                unplate_app_icons(&mut children, ext);
             }
+            out.push((k as u8, children));
         }
-        // a submenu filled now may have loaded handlers of its own: kept loaded as well (issue 605)
-        crate::extpin::pin_loaded();
-        Ok(out)
-    })
+    }
+    // a submenu filled now may have loaded handlers of its own: kept loaded as well (issue 605)
+    crate::extpin::pin_loaded();
+    Ok(out)
 }
 
 /// Lets a submenu that fills itself when it opens (Send to, Open with…) do so.
@@ -623,12 +634,13 @@ fn needs_state_wait(items: &[ShellItem]) -> bool {
     })
 }
 
-/// Copies the `enabled` of the rows of `fresh` (same menu read again) onto `items`, by command id.
+/// Copies the `enabled` and `checked` of the rows of `fresh` (same menu read again) onto `items`, by command id.
 fn apply_states(items: &mut [ShellItem], fresh: &[ShellItem]) {
     for i in items.iter_mut() {
         if i.id != 0 {
             if let Some(f) = fresh.iter().find(|f| f.id == i.id) {
                 i.enabled = f.enabled;
+                i.checked = f.checked;
             }
         }
         if !i.children.is_empty() {
@@ -799,6 +811,26 @@ pub fn invoke_default(owner: HWND, target: &ShellTarget) -> anyhow::Result<()> {
         let _ = DestroyMenu(hmenu);
         crate::extpin::pin_loaded();
         r
+    }
+}
+
+/// Windows Terminal's "Open in Terminal" in the classic menu: its stable and Preview builds' command classes.
+pub fn is_windows_terminal_verb(verb: &str) -> bool {
+    const WT: [&str; 2] = ["{9f156763-7844-4dc4-b2b1-901f640f5155}", "{02db545a-3e20-46de-83a5-1329b1e88b6b}"];
+    WT.iter().any(|v| v.eq_ignore_ascii_case(verb.trim()))
+}
+
+/// Takes the shell's top-level rows whose verb `hide` names out of `hmenu` (the shell's ids are 1..=0x7FFF, offset id - 1).
+fn remove_verbs(hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU, cm: &IContextMenu, hide: fn(&str) -> bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{DeleteMenu, GetMenuItemCount, GetMenuItemID, MF_BYPOSITION};
+    unsafe {
+        let n = GetMenuItemCount(Some(hmenu));
+        for pos in (0..n.max(0)).rev() {
+            let id = GetMenuItemID(hmenu, pos);
+            if (1..=0x7FFF).contains(&id) && hide(&verb_of(cm, (id - 1) as usize)) {
+                let _ = DeleteMenu(hmenu, pos as u32, MF_BYPOSITION);
+            }
+        }
     }
 }
 
@@ -987,6 +1019,7 @@ unsafe fn read_menu(
                 verb: String::new(),
                 icon: None,
                 enabled: false,
+                checked: false,
                 separator: true,
                 children: Vec::new(),
                 deferred: None,
@@ -1020,6 +1053,7 @@ unsafe fn read_menu(
                     verb,
                     icon: unsafe { item_icon(&mii) },
                     enabled: !mii.fState.contains(MFS_DISABLED),
+                    checked: has_tick(&mii),
                     separator: false,
                     children: Vec::new(),
                     deferred: Some(k),
@@ -1048,6 +1082,7 @@ unsafe fn read_menu(
             verb,
             icon: unsafe { item_icon(&mii) },
             enabled: !mii.fState.contains(MFS_DISABLED),
+            checked: has_tick(&mii),
             separator: false,
             children,
             deferred: None,
@@ -1088,6 +1123,13 @@ unsafe fn item_icon(mii: &windows::Win32::UI::WindowsAndMessaging::MENUITEMINFOW
     use windows::Win32::UI::WindowsAndMessaging::MFS_CHECKED;
     let mark = if mii.fState.contains(MFS_CHECKED) { mii.hbmpChecked } else { mii.hbmpUnchecked };
     unsafe { bitmap_bgra(mii.hbmpItem).or_else(|| bitmap_bgra(mark)) }
+}
+
+/// Whether Windows draws its own tick on the item. A checked item with a picture of its own in `hbmpChecked` shows that picture
+/// instead, which [`item_icon`] reads.
+fn has_tick(mii: &windows::Win32::UI::WindowsAndMessaging::MENUITEMINFOW) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::MFS_CHECKED;
+    mii.fState.contains(MFS_CHECKED) && mii.hbmpChecked.is_invalid()
 }
 
 /// Reads a menu item bitmap as BGRA. Special `HBMMENU_*` values (owner-drawn callbacks,
@@ -1169,6 +1211,11 @@ fn run_menu(
             return Err(e.into());
         }
         insert_extras(hmenu, extra);
+        // inalterm chosen as rustyfiles' terminal: Windows Terminal's own "Open in Terminal" goes, our row (named inalterm) stays
+        // (user, 2026-12-23: "the old context menu should not show Terminal when inalterm is the default, inalterm instead")
+        if crate::shell::is_inalterm_selected() {
+            remove_verbs(hmenu, cm, is_windows_terminal_verb);
+        }
         crate::extpin::pin_loaded();
 
         let cm2: Option<IContextMenu2> = cm.cast().ok();
@@ -1364,7 +1411,7 @@ mod tests {
     }
 
     fn leaf(id: u32, verb: &str, enabled: bool) -> ShellItem {
-        ShellItem { id, label: format!("row{id}"), hint: None, mnemonic: None, verb: verb.into(), icon: None, enabled, separator: false, children: Vec::new(), deferred: None }
+        ShellItem { id, label: format!("row{id}"), hint: None, mnemonic: None, verb: verb.into(), icon: None, enabled, checked: false, separator: false, children: Vec::new(), deferred: None }
     }
 
     #[test]
@@ -1392,6 +1439,8 @@ mod tests {
         apply_states(&mut items, &[leaf(1, "", true), leaf(2, "open", true)]);
         assert!(items[0].enabled && items[1].enabled);
         assert!(!needs_state_wait(&items));
+        apply_states(&mut items, &[ShellItem { checked: true, ..leaf(1, "", true) }]);
+        assert!(items[0].checked && !items[1].checked);
     }
     #[test]
     fn only_a_single_shortcut_is_looked_into_for_open_file_location() {
@@ -1515,15 +1564,16 @@ mod tests {
             // 4) a checked item with an explicit checked bitmap uses hbmpChecked
             insert(3, true, HBITMAP::default(), colour);
 
-            let read = |i: u32| {
+            let info = |i: u32| {
                 let mut mii = MENUITEMINFOW {
                     cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
                     fMask: MIIM_STATE | MIIM_BITMAP | MIIM_CHECKMARKS,
                     ..Default::default()
                 };
                 GetMenuItemInfoW(hmenu, i, true, &mut mii).unwrap();
-                item_icon(&mii)
+                mii
             };
+            let read = |i: u32| item_icon(&info(i));
             let icon = read(0).expect("the colour picture is the icon");
             assert_eq!((icon.width, icon.height), (16, 16));
             assert!(!icon.monochrome);
@@ -1540,6 +1590,8 @@ mod tests {
             let checked_icon = read(3).expect("checked item reads hbmpChecked");
             assert_eq!((checked_icon.width, checked_icon.height), (16, 16));
             assert!(!checked_icon.monochrome);
+            // only the standard mark is a tick: not an unchecked item, nor one that shows its own picture
+            assert_eq!([0, 1, 2, 3].map(|i| has_tick(&info(i))), [false, false, true, false]);
 
             let _ = DestroyMenu(hmenu);
             let _ = DeleteObject(HGDIOBJ(colour.0));
@@ -1624,6 +1676,26 @@ mod tests {
         assert!(!is_opaque(&icon(&[255, 0], false)));
         assert!(!is_opaque(&icon(&[255, 128], false)));
         assert!(!is_opaque(&icon(&[255, 255], true)), "a check-mark mask is tinted, not replaced");
+    }
+
+    /// Issue 4689: a network share (`\\server\share`) and a drive root have no `Path::parent`; their menu is built through their
+    /// parent in the shell (the server, This PC), so they have Windows' rows ("Show more options", "Map network drive…") too.
+    /// `\\localhost\C$` stands for a share: every PC has it, and the menu is built without opening it.
+    #[test]
+    fn a_share_and_a_drive_root_have_windows_menu() {
+        use super::{ShellTarget, build};
+        use std::path::PathBuf;
+        for p in [r"\\localhost\C$", r"C:\"] {
+            let p = PathBuf::from(p);
+            assert!(p.parent().is_none(), "{} has no parent of its own", p.display());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let item = p.clone();
+            crate::sta::run(move |owner| {
+                let _ = tx.send(build(owner, &ShellTarget::Items(vec![item]), false).map(|(_, v)| v.len()).map_err(|e| format!("{e:#}")));
+            });
+            let rows = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+            assert!(rows.as_ref().is_ok_and(|n| *n > 0), "{}: {rows:?}", p.display());
+        }
     }
 }
 
@@ -2201,5 +2273,12 @@ mod background_cascading_menus {
         assert_eq!(made.parent(), Some(dir_guard.0.as_path()));
         assert_ne!(made.file_name().unwrap(), "New Text Document.txt", "the file that was there before is not the new one");
         assert!(made.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")));
+    }
+
+    #[test]
+    fn windows_terminal_s_classic_verb_is_known() {
+        assert!(super::is_windows_terminal_verb("{9F156763-7844-4DC4-B2B1-901F640F5155}"));
+        assert!(super::is_windows_terminal_verb("{02db545a-3e20-46de-83a5-1329b1e88b6b}"));
+        assert!(!super::is_windows_terminal_verb("open"));
     }
 }
